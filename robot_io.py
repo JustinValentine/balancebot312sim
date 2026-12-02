@@ -1,0 +1,246 @@
+"""How to talk to BalanceBot: read the IMU and wheels, send wheel torques, run at a fixed rate,
+stop safely. There is no controller in here: that is yours to write, in controller().
+
+    python3 robot_io.py --sim                  # against the MuJoCo model
+    mjpython robot_io.py --sim --view          # same, with a 3D view (macOS)
+    sudo python3 robot_io.py --read            # robot: print the sensors, motors off
+    sudo python3 robot_io.py --wheel-test      # robot: nudge each wheel (lift it first)
+    sudo python3 robot_io.py                   # robot: run controller()
+
+The program is the same on both; only the Robot class changes. Robot.step() sends the wheel
+torques and returns the readings, already in the robot's own frame:
+
+    x forward (toward the side the Pi is on), y left (along the axle), z up
+    pitch > 0 = leaning forward;  wheel angle > 0 = rolled forward;  yaw > 0 = turning left
+
+Try your controller in --sim first. On the robot, start with a low --torque-limit, hold it
+upright when it starts, and keep a hand near it.
+"""
+import argparse, asyncio, json, math, os, sys, time
+import numpy as np
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+
+DT = 0.005            # s, 200 Hz. One pi3hat cycle (both motors + IMU) takes ~2.7 ms on the Pi 4
+WHEEL_R = 0.0575      # m (115 mm wheels)
+TRACK = 0.1546        # m between the wheel contact points
+TILT_CUTOFF = 40.0    # deg: motors off past this
+
+
+# ---------------------------------------------------------------------------------------------
+# The real robot: Raspberry Pi 4 + mjbots pi3hat + two moteus r4.11 (one per CAN bus)
+# ---------------------------------------------------------------------------------------------
+class RealRobot:
+    def __init__(self, torque_limit):
+        import moteus, moteus_pi3hat
+        self.moteus = moteus
+        # robot.json holds this robot's wiring and IMU calibration (see ROBOT.md)
+        self.r = json.load(open(os.path.join(ROOT, "robot.json")))
+        self.torque_limit = torque_limit
+        # moteus_pi3hat 1.1.0 crashes when the IMU is read in the same cycle as the motors
+        # unless its IMU message has a 'channel' attribute
+        moteus_pi3hat.CanAttitudeWrapper.channel = None
+        self.transport = moteus_pi3hat.Pi3HatRouter(servo_bus_map={
+            self.r["left"]["bus"]: [self.r["left"]["id"]], self.r["right"]["bus"]: [self.r["right"]["id"]]})
+        self.motor = {side: moteus.Controller(id=self.r[side]["id"], transport=self.transport)
+                      for side in ("left", "right")}
+        self.R = imu_to_body(self.r["imu_up"], self.r["imu_axle"])
+        self.pitch_trim = math.radians(self.r.get("pitch_trim_deg", 0.0))
+
+    def _torque_command(self, side, tau):
+        # Pure torque: position=nan and kp=kd=0 turn the moteus position loop off, so the motor
+        # just makes feedforward_torque (N m). The watchdog stops the motor if commands stop
+        # arriving (program crashed, Pi froze). query=True asks for position, velocity, etc. back.
+        return self.motor[side].make_position(
+            position=math.nan, velocity=0.0, kp_scale=0.0, kd_scale=0.0,
+            feedforward_torque=self.r[side]["sign"] * tau,     # sign: + rolls this wheel forward
+            maximum_torque=self.torque_limit, watchdog_timeout=0.1, query=True)
+
+    async def step(self, tau_left, tau_right, motors_on=True):
+        if motors_on:
+            cmds = [self._torque_command("left", tau_left), self._torque_command("right", tau_right)]
+        else:
+            cmds = [self.motor[s].make_stop(query=True) for s in ("left", "right")]
+        try:
+            # one SPI transaction: both CAN commands out, both replies and the IMU back.
+            # If a moteus does not answer the cycle never returns, hence the timeout.
+            replies = await asyncio.wait_for(self.transport.cycle(cmds, request_attitude=True), 0.004)
+        except asyncio.TimeoutError:
+            raise RuntimeError("a moteus did not answer (powered? CAN cable? id/bus in robot.json?)")
+
+        out = {"wheel_pos": [0.0, 0.0], "wheel_vel": [0.0, 0.0], "voltage": None, "fault": None}
+        Reg = self.moteus.Register
+        for msg in replies:
+            if msg.id == -1:                                   # the pi3hat IMU
+                acc = raw_accel(msg)                           # m/s^2, gravity included
+                gyro = np.radians([msg.rate_dps.x, msg.rate_dps.y, msg.rate_dps.z])
+                out["acc"] = self.R @ acc
+                out["gyro"] = self.R @ gyro
+                continue
+            for i, side in enumerate(("left", "right")):
+                if msg.id == self.r[side]["id"]:
+                    s = self.r[side]["sign"]
+                    # moteus reports revolutions of the rotor relative to its stator, i.e. the
+                    # wheel angle relative to the body (direct drive, no gearbox)
+                    out["wheel_pos"][i] = s * 2 * math.pi * msg.values[Reg.POSITION]    # rad
+                    out["wheel_vel"][i] = s * 2 * math.pi * msg.values[Reg.VELOCITY]    # rad/s
+                    out["voltage"] = msg.values.get(Reg.VOLTAGE)
+                    if msg.values.get(Reg.MODE) == 1:          # 1 = fault
+                        out["fault"] = "%s wheel fault %s" % (side, msg.values.get(Reg.FAULT))
+        return out
+
+    async def stop(self):
+        await self.transport.cycle([self.motor[s].make_stop() for s in ("left", "right")])
+
+
+def raw_accel(att):
+    """The pi3hat reports acceleration with gravity removed. Controllers want the raw
+    accelerometer (gravity in it tells you the tilt), so put it back. The formula is the
+    pi3hat firmware's own, inverted (fw/attitude_reference.h in mjbots/pi3hat)."""
+    q = att.attitude; w, x, y, z = q.w, q.x, q.y, q.z
+    down = -np.array([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)])
+    return np.array([att.accel_mps2.x, att.accel_mps2.y, att.accel_mps2.z]) + 9.81 * down
+
+
+def imu_to_body(up, axle):
+    """Rotation from the IMU's axes to the robot's (rows: forward, left, up)."""
+    a = np.array(axle, float); a /= np.linalg.norm(a)
+    u = np.array(up, float); u -= a * (a @ u); u /= np.linalg.norm(u)
+    return np.array([np.cross(a, u), a, u])
+
+
+# ---------------------------------------------------------------------------------------------
+# The simulator: the same step() on the MuJoCo model, with sensor noise and a one-cycle delay
+# ---------------------------------------------------------------------------------------------
+class SimRobot:
+    def __init__(self, torque_limit, view=False, **variant):
+        import bbsim
+        self.sim = bbsim.Sim(dt=DT, **variant)        # held upright by a "hand", like you will
+        self.R = imu_to_body(bbsim.SIM_IMU_UP, bbsim.SIM_IMU_AXLE)
+        self.torque_limit = torque_limit
+        self.viewer = None
+        if view:
+            import mujoco.viewer
+            self.viewer = mujoco.viewer.launch_passive(self.sim.m, self.sim.d)
+
+    async def step(self, tau_left, tau_right, motors_on=True):
+        acc, gyro, pos, vel = self.sim.sense()
+        if motors_on and self.sim.held and not getattr(self, "lifted", False):
+            self.sim.release()               # the hand holding it upright lets go
+        lim = self.torque_limit
+        if not motors_on:
+            tau_left = tau_right = 0.0
+        self.sim.actuate(max(-lim, min(lim, tau_left)), max(-lim, min(lim, tau_right)))
+        if self.viewer is not None:
+            self.viewer.sync()
+        return {"acc": self.R @ acc, "gyro": self.R @ gyro, "wheel_pos": list(pos),
+                "wheel_vel": list(vel), "voltage": 36.0, "fault": None}
+
+    async def stop(self):
+        pass
+
+    def lift(self):
+        self.lifted = True
+        self.sim.lift(0.05)                  # the hand holds it 5 cm up: wheels spin freely
+
+    def push(self, newtons):
+        self.sim.push(newtons)               # a 0.1 s shove at the battery, forward if > 0
+
+
+# ---------------------------------------------------------------------------------------------
+# Your controller goes here
+# ---------------------------------------------------------------------------------------------
+def controller(s, t):
+    """Called every DT seconds with the latest readings s (robot frame, see the top of the file):
+
+        s["acc"]        accelerometer, m/s^2 (gravity included: at rest it reads about [0, 0, 9.8])
+        s["gyro"]       rotation rates, rad/s: [roll, pitch (about the axle), yaw]
+        s["wheel_pos"]  [left, right] wheel angle relative to the body, rad, from where it started
+        s["wheel_vel"]  [left, right] wheel speed relative to the body, rad/s
+        s["voltage"]    battery, V
+
+    t is the time since the motors came on. Return the (left, right) wheel torque in N m;
+    + rolls that wheel forward. Whatever you return is clipped to --torque-limit.
+    """
+    return 0.0, 0.0
+
+
+def wheel_test(s, t):
+    """--wheel-test: each wheel in turn gets a small forward torque. Use it with the robot lying on
+    a ball or held off the floor, to see that commands reach the motors and + means forward."""
+    if t < 1.0:
+        return 0.15, 0.0             # left wheel forward
+    if 1.5 < t < 2.5:
+        return 0.0, 0.15             # right wheel forward
+    return 0.0, 0.0
+
+
+def tilt_from_gravity(acc):
+    """A rough tilt for the safety cutoff only: wrong while the robot accelerates."""
+    return math.degrees(math.atan2(-acc[0], acc[2]))
+
+
+# ---------------------------------------------------------------------------------------------
+async def main(a):
+    robot = (SimRobot(a.torque_limit, a.view, friction=a.friction) if a.sim
+             else RealRobot(a.torque_limit))
+    control = wheel_test if a.wheel_test else controller
+    if a.sim and a.wheel_test:
+        robot.lift()
+    duration = 3.0 if a.wheel_test else a.duration
+    print("motors off; printing the sensors (Ctrl-C to stop)" if a.read else
+          "motors on for %.0f s (Ctrl-C to stop)" % duration)
+    wheel0 = None
+    t0 = time.perf_counter(); t_next = t0; k = 0; tau = (0.0, 0.0)
+    try:
+        while a.read or k * DT < duration:
+            s = await robot.step(*tau, motors_on=not a.read)
+            if s["fault"]:
+                print("stopping:", s["fault"]); break
+            if wheel0 is None:
+                wheel0 = list(s["wheel_pos"])        # the moteus counts from power-up, not from 0
+            s["wheel_pos"] = [p - p0 for p, p0 in zip(s["wheel_pos"], wheel0)]
+            tilt = tilt_from_gravity(s["acc"])
+            if not a.read and not a.wheel_test and abs(tilt) > TILT_CUTOFF:
+                print("tilted past %.0f deg: motors off" % TILT_CUTOFF); break
+            if not a.read:
+                lim = a.torque_limit
+                tau = tuple(max(-lim, min(lim, x)) for x in control(s, k * DT))
+            if a.sim and a.push and abs(k * DT - 3.0) < DT / 2:
+                robot.push(a.push); print("push %+.0f N" % a.push)
+            if k % int(0.2 / DT) == 0:
+                print("acc %s m/s2  gyro %s rad/s  wheels %+7.2f %+7.2f rad  %+6.1f %+6.1f rad/s  "
+                      "tilt %+5.1f deg  torque %+.2f %+.2f  %s" % (
+                          np.round(s["acc"], 2), np.round(s["gyro"], 2), *s["wheel_pos"], *s["wheel_vel"],
+                          tilt, *tau, "%.1f V" % s["voltage"] if s["voltage"] else ""))
+            k += 1
+            # keep a fixed rate on the robot (the simulator runs as fast as it can, unless viewed)
+            if not a.sim or a.view:
+                t_next += DT
+                rest = t_next - time.perf_counter()
+                if rest > 0.0015:
+                    time.sleep(rest - 0.001)         # the OS wakes us a little late,
+                while time.perf_counter() < t_next:  # so spin out the last millisecond
+                    pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        await robot.stop()
+        print("motors off")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--sim", action="store_true", help="run on the MuJoCo model")
+    ap.add_argument("--view", action="store_true", help="with --sim: show it (use mjpython on macOS)")
+    ap.add_argument("--read", action="store_true", help="motors off, just print the sensors")
+    ap.add_argument("--wheel-test", action="store_true", help="nudge each wheel forward in turn")
+    ap.add_argument("--duration", type=float, default=20.0, help="s with the motors on")
+    ap.add_argument("--torque-limit", type=float, default=0.8, help="N m per wheel (motor peak ~1.7)")
+    ap.add_argument("--push", type=float, default=0.0, help="with --sim: shove it with this many N at 3 s")
+    ap.add_argument("--friction", type=float, default=0.6, help="with --sim: wheel-floor friction")
+    try:
+        asyncio.run(main(ap.parse_args()))
+    except KeyboardInterrupt:
+        pass

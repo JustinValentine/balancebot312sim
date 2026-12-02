@@ -12,6 +12,7 @@ mjpython robot_io.py --sim --view      # with a 3D view (on Windows/Linux: pytho
 
 - `robot_io.py`: reads the sensors and drives the wheels, on the robot or in the simulator. Write your controller in `controller()`.
 - `bbsim.py`: the simulator (physics and sensors only).
+- `BalanceBot_Getting_Started.md`: where to start, in the simulator and on the robot.
 - `ROBOT.md`: everything about the robot you need: frames, signs, IMU, masses, limits, safety, how to connect.
 - `robot.json`: this robot's wiring and IMU calibration.
 - `model/`: the MuJoCo model, built from the CAD.
